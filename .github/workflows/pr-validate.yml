@@ -1,0 +1,33 @@
+name: validate
+# Auto-runs on PRs but deploys NOTHING: fmt, terraform validate, python compile.
+on:
+  pull_request:
+    paths:
+      - "infra/**"
+      - "services/**"
+      - "tests/**"
+      - "Makefile"
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: fmt check
+        run: terraform fmt -recursive -check infra
+
+      - name: validate modules
+        run: |
+          for d in infra/modules/*/; do
+            (cd "$d" && terraform init -backend=false && terraform validate)
+          done
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: compile lambdas
+        run: python3 -m py_compile services/*/app.py && echo "py OK"
