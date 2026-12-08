@@ -35,3 +35,6 @@ venv/
 .idea/
 .vscode/
 *.swp
+
+# library-style modules resolve their own providers
+infra/modules/*/.terraform.lock.hcl

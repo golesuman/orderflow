@@ -117,12 +117,21 @@ module "api" {
   handler_function_name = module.api_handler.function_name
 }
 
+module "assets" {
+  source  = "../../modules/assets"
+  project = "orderflow"
+  env     = "local"
+}
+
 module "edge" {
-  source              = "../../modules/edge"
-  project             = "orderflow"
-  env                 = "local"
-  api_endpoint        = module.api.endpoint
-  rate_limit_per_5min = 300
+  source                        = "../../modules/edge"
+  project                       = "orderflow"
+  env                           = "local"
+  api_endpoint                  = module.api.endpoint
+  assets_bucket_id              = module.assets.bucket_id
+  assets_bucket_arn             = module.assets.bucket_arn
+  assets_bucket_regional_domain = module.assets.bucket_regional_domain
+  rate_limit_per_5min           = 300
 }
 
 output "api_id" { value = module.api.api_id }

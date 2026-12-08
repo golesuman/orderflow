@@ -103,13 +103,22 @@ module "api" {
   throttle_burst        = 200
 }
 
+module "assets" {
+  source  = "../../modules/assets"
+  project = "orderflow"
+  env     = "staging"
+}
+
 module "edge" {
-  source              = "../../modules/edge"
-  project             = "orderflow"
-  env                 = "staging"
-  api_endpoint        = module.api.endpoint
-  rate_limit_per_5min = 300
-  providers           = { aws = aws.use1 }
+  source                        = "../../modules/edge"
+  project                       = "orderflow"
+  env                           = "staging"
+  api_endpoint                  = module.api.endpoint
+  assets_bucket_id              = module.assets.bucket_id
+  assets_bucket_arn             = module.assets.bucket_arn
+  assets_bucket_regional_domain = module.assets.bucket_regional_domain
+  rate_limit_per_5min           = 300
+  providers                     = { aws = aws.use1 }
 }
 
 module "observability" {
