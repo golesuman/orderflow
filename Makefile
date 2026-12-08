@@ -91,6 +91,9 @@ apply-local: package
 	if [ -n "$$SECRET" ]; then aws secretsmanager put-secret-value --secret-id "$$SECRET" --secret-string '{"webhook_url":""}' >/dev/null || true; fi
 	@echo "local stack up. run: make seed-local"
 
+seed-items:
+	chmod +x tests/seed-items.sh && ./tests/seed-items.sh
+
 seed-local:
 	chmod +x tests/seed-local.sh && ./tests/seed-local.sh
 

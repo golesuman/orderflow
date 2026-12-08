@@ -13,10 +13,11 @@ sequenceDiagram
     participant N as notifier
     C->>E: POST /orders + Idempotency-Key
     E->>H: proxy
+    H->>D: validate SKUs (ITEM# batch read)
     H->>D: claim IDEM (attribute_not_exists)
-    H->>D: put ORDER (CREATED)
+    H->>D: put ORDER (CREATED, price snapshot)
     H->>B: PutEvents OrderPlaced (ids only)
-    H-->>C: 201 order_id
+    H-->>C: 201 order_id + items[] (name, price, image_url)
     B->>I: OrderPlaced
     I->>D: CREATED to RESERVED (conditional)
     I->>B: PutEvents InventoryReserved
