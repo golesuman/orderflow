@@ -34,12 +34,12 @@ NODES = [
     ("waf", "waf.png", "WAF", "managed + rate rule", 470, 200),
     ("apigw", "api-gateway.png", "API Gateway", "POST /orders", 670, 200),
     ("api", "lambda.png", "api-handler", "validate + idempotent write", 870, 200),
-    ("ddb", "dynamodb.png", "DynamoDB", "orders + IDEM", 1110, 200),
+    ("ddb", "dynamodb.png", "DynamoDB", "metadata only: orders, items, IDEM", 1110, 200),
     ("eb", "eventbridge.png", "EventBridge", "bus + 7d archive", 870, 580),
     ("inv", "lambda.png", "inventory", "CREATED to RESERVED", 1110, 580),
     ("notif", "lambda.png", "notifier", "RESERVED to NOTIFIED", 1110, 800),
     ("sm", "secrets-manager.png", "Secrets Manager", "webhook, ARN in env", 1350, 800),
-    ("s3", "s3.png", "S3 assets", "product images, edge-cached", 270, 580),
+    ("s3", "s3.png", "S3 assets", "bytes: product JPGs, edge-cached", 270, 580),
     ("dlq", "simple-queue-service-sqs.png", "SQS DLQ", "3 retries, 14d", 1350, 580),
     ("cw", "cloudwatch.png", "CloudWatch", "SLO dashboard + alarms", 1350, 200),
 ]
@@ -79,7 +79,7 @@ ROUTES = [
     ("eb", "dlq", "after 3 retries", True, [(918, 540), (1398, 540)]),
     ("notif", "ddb", "notify", False, [(1280, 848), (1280, 248)]),
     ("notif", "sm", "resolve at runtime", False, []),
-    ("api", "client", "201 order_id (sync, via API GW + CloudFront)", False, [(918, 160), (118, 160)]),
+    ("api", "client", "201: order + image URLs (sync, via API GW + CloudFront)", False, [(918, 160), (118, 160)]),
     ("cf", "s3", "origin fetch on miss — hits served from edge", False, []),
 ]
 LABEL_POS = {
