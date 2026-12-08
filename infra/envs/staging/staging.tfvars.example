@@ -1,0 +1,6 @@
+# Copy to staging.tfvars (gitignored), fill real values. Never commit.
+region               = "ap-south-1"
+artifact_bucket      = "orderflow-artifacts-ACCOUNTID"
+lambda_version_tag   = "v20261208.a3b6459"
+lambda_version_id    = ""
+lambda_code_hash     = ""

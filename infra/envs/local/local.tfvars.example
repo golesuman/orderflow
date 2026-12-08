@@ -1,0 +1,3 @@
+# LocalStack: no backend config needed (backend "local").
+# Copy to local.tfvars (gitignored) if you want to override the tag.
+lambda_version_tag = "vlocal"
