@@ -39,8 +39,9 @@ module "api_handler" {
   table_arn         = module.table.table_arn
   bus_arn           = module.bus.bus_arn
   env_vars = {
-    TABLE_NAME = module.table.table_name
-    BUS_NAME   = module.bus.bus_name
+    TABLE_NAME  = module.table.table_name
+    BUS_NAME    = module.bus.bus_name
+    EDGE_DOMAIN = module.edge.distribution_domain
   }
 }
 
