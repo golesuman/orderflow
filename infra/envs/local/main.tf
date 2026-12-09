@@ -54,12 +54,10 @@ module "api_handler" {
   s3_bucket         = aws_s3_bucket.artifacts.id
   s3_key            = "lambdas/api-handler/${var.lambda_version_tag}.zip"
   s3_object_version = var.lambda_version_id != "" ? var.lambda_version_id : null
-  source_code_hash  = var.lambda_code_hash
+  source_code_hash  = var.lambda_code_hash != "" ? var.lambda_code_hash : try(filebase64sha256("${path.module}/../../../build/api-handler.zip"), "")
   table_arn         = module.table.table_arn
-  bus_arn           = module.bus.bus_arn
   env_vars = {
     TABLE_NAME  = module.table.table_name
-    BUS_NAME    = module.bus.bus_name
     EDGE_DOMAIN = module.edge.distribution_domain
   }
 }
@@ -72,7 +70,7 @@ module "inventory" {
   s3_bucket                = aws_s3_bucket.artifacts.id
   s3_key                   = "lambdas/inventory/${var.lambda_version_tag}.zip"
   s3_object_version        = var.lambda_version_id != "" ? var.lambda_version_id : null
-  source_code_hash         = var.lambda_code_hash
+  source_code_hash         = var.lambda_code_hash != "" ? var.lambda_code_hash : try(filebase64sha256("${path.module}/../../../build/inventory.zip"), "")
   timeout_s                = 15
   reserved_concurrency     = 10
   table_arn                = module.table.table_arn
@@ -80,7 +78,6 @@ module "inventory" {
   allow_eventbridge_invoke = true
   env_vars = {
     TABLE_NAME = module.table.table_name
-    BUS_NAME   = module.bus.bus_name
   }
 }
 
@@ -92,8 +89,9 @@ module "notifier" {
   s3_bucket                = aws_s3_bucket.artifacts.id
   s3_key                   = "lambdas/notifier/${var.lambda_version_tag}.zip"
   s3_object_version        = var.lambda_version_id != "" ? var.lambda_version_id : null
-  source_code_hash         = var.lambda_code_hash
+  source_code_hash         = var.lambda_code_hash != "" ? var.lambda_code_hash : try(filebase64sha256("${path.module}/../../../build/notifier.zip"), "")
   table_arn                = module.table.table_arn
+  bus_arn                  = module.bus.bus_arn
   allow_eventbridge_invoke = true
   create_secret            = true
   secret_name_suffix       = "webhook"
@@ -108,6 +106,25 @@ module "bus" {
   env                  = "local"
   inventory_target_arn = module.inventory.function_arn
   notifier_target_arn  = module.notifier.function_arn
+}
+
+module "publisher" {
+  source            = "../../modules/lambda"
+  project           = "orderflow"
+  env               = "local"
+  name              = "publisher"
+  s3_bucket         = aws_s3_bucket.artifacts.id
+  s3_key            = "lambdas/publisher/${var.lambda_version_tag}.zip"
+  s3_object_version = var.lambda_version_id != "" ? var.lambda_version_id : null
+  source_code_hash  = var.lambda_code_hash != "" ? var.lambda_code_hash : try(filebase64sha256("${path.module}/../../../build/publisher.zip"), "")
+  memory_mb         = 128
+  timeout_s         = 30
+  bus_arn           = module.bus.bus_arn
+  stream_arn        = module.table.stream_arn
+  enable_stream     = true
+  env_vars = {
+    BUS_NAME = module.bus.bus_name
+  }
 }
 
 module "api" {

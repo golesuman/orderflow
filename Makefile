@@ -3,6 +3,7 @@
 ENV ?= dev
 REGION ?= ap-south-1
 TAG ?= v$(shell date +%Y%m%d).$(shell git rev-parse --short HEAD 2>/dev/null || echo local)
+RATE ?= 100
 ARTIFACT_BUCKET ?= orderflow-artifacts-$(shell aws sts get-caller-identity --query Account --output text 2>/dev/null)
 TFDIR = infra/envs/$(ENV)
 
@@ -13,7 +14,7 @@ install:
 
 package:
 	rm -rf build && mkdir -p build
-	for s in api-handler inventory notifier; do \
+	for s in api-handler inventory notifier publisher; do \
 	  rm -rf build/pkg-$$s build/$$s.zip; \
 	  mkdir -p build/pkg-$$s; \
 	  pip install -q -r services/$$s/requirements.txt -t build/pkg-$$s/; \
@@ -25,7 +26,9 @@ package:
 upload: package
 	aws s3 cp build/ s3://$(ARTIFACT_BUCKET)/lambdas/ --recursive --exclude "*" --include "*.zip"
 	@echo "TAG=$(TAG) — rename zips to tag-pinned keys:"
-	@echo "  aws s3 mv s3://$(ARTIFACT_BUCKET)/lambdas/api-handler.zip s3://$(ARTIFACT_BUCKET)/lambdas/api-handler/$(TAG).zip"
+	@for s in api-handler inventory notifier publisher; do \
+	  echo "  aws s3 mv s3://$(ARTIFACT_BUCKET)/lambdas/$$s.zip s3://$(ARTIFACT_BUCKET)/lambdas/$$s/$(TAG).zip"; \
+	done
 
 plan:
 	cd $(TFDIR) && terraform init \
@@ -51,7 +54,7 @@ seed:
 	@echo 'curl -s -X POST $$(cd $(TFDIR) && terraform output -raw edge_domain)/orders ... (use api_endpoint for direct)'
 
 k6-load:
-	k6 run -e BASE_URL=$$(cd $(TFDIR) && terraform output -raw api_endpoint) tests/k6/load.js
+	k6 run -e BASE_URL=$$(cd $(TFDIR) && terraform output -raw api_endpoint) -e RATE=$(RATE) tests/k6/load.js
 
 k6-abuse:
 	k6 run -e BASE_URL=https://$$(cd $(TFDIR) && terraform output -raw edge_domain) tests/k6/abuse.js
@@ -76,17 +79,18 @@ up-local:
 	@echo "floci up: http://localhost:4566 (UI: http://localhost:4566/_floci/ui)"
 
 plan-local:
-	cd infra/envs/local && terraform init && terraform plan -var-file="local.tfvars" 2>/dev/null || terraform plan
+	(cd infra/envs/local && terraform init && terraform plan)
 
 apply-local: package
+	set -e; \
 	export AWS_ENDPOINT_URL=http://localhost:4566 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1; \
-	cd infra/envs/local && terraform init >/dev/null; \
-	cd infra/envs/local && terraform apply -auto-approve \
-	  -target=aws_s3_bucket.artifacts -target=aws_s3_bucket_versioning.artifacts; \
-	for s in api-handler inventory notifier; do \
+	(cd infra/envs/local && terraform init >/dev/null); \
+	(cd infra/envs/local && terraform apply -auto-approve \
+	  -target=aws_s3_bucket.artifacts -target=aws_s3_bucket_versioning.artifacts); \
+	for s in api-handler inventory notifier publisher; do \
 	  aws s3 cp build/$$s.zip s3://orderflow-artifacts-local/lambdas/$$s/vlocal.zip; \
 	done; \
-	cd infra/envs/local && terraform apply -auto-approve -var="lambda_version_tag=vlocal"; \
+	(cd infra/envs/local && terraform apply -auto-approve -var="lambda_version_tag=vlocal"); \
 	SECRET=$$(cd infra/envs/local && terraform output -raw notifier_secret_arn 2>/dev/null || true); \
 	if [ -n "$$SECRET" ]; then aws secretsmanager put-secret-value --secret-id "$$SECRET" --secret-string '{"webhook_url":""}' >/dev/null || true; fi
 	@echo "local stack up. run: make seed-local"

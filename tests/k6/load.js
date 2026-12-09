@@ -1,16 +1,28 @@
 import http from 'k6/http';
-import { check, sleep } from 'k6';
+import { check } from 'k6';
 import exec from 'k6/execution';
 
-// Legit traffic: POST /orders with fresh Idempotency-Key per iteration.
-// SLO: p95 < 250ms @ 100 VUs. Pass BASE_URL, e.g.:
-//   k6 run -e BASE_URL=https://xxxx.execute-api.ap-south-1.amazonaws.com tests/k6/load.js
+// Target arrival-rate test: POST /orders with a fresh Idempotency-Key.
+// SLO: p95 < 250ms at RATE req/s. Pass BASE_URL and optional RATE, e.g.:
+//   RATE=200 k6 run -e BASE_URL=https://... tests/k6/load.js
+// This consumes stock. Re-run tests/seed-items.sh after a long test.
+const RATE = Number(__ENV.RATE || 100);
+
 export const options = {
-  stages: [
-    { duration: '1m', target: 50 },
-    { duration: '3m', target: 100 },
-    { duration: '1m', target: 0 },
-  ],
+  scenarios: {
+    orders: {
+      executor: 'ramping-arrival-rate',
+      startRate: 10,
+      timeUnit: '1s',
+      preAllocatedVUs: 50,
+      maxVUs: 300,
+      stages: [
+        { duration: '1m', target: Math.max(10, Math.floor(RATE / 2)) },
+        { duration: '3m', target: RATE },
+        { duration: '1m', target: 0 },
+      ],
+    },
+  },
   thresholds: {
     http_req_failed: ['rate<0.01'],
     http_req_duration: ['p(95)<250'],
@@ -30,9 +42,8 @@ export default function () {
     'created': (r) => r.status === 201,
     'has order_id': (r) => (r.json() || {}).order_id !== undefined,
   });
-  sleep(0.5);
 }
 
 export function handleSummary(data) {
-  return { stdout: `p95=${data.metrics.http_req_duration.values['p(95)'].toFixed(1)}ms fail=${(data.metrics.http_req_failed.values.rate * 100).toFixed(2)}%\n` };
+  return { stdout: `rate=${RATE}/s p95=${data.metrics.http_req_duration.values['p(95)'].toFixed(1)}ms fail=${(data.metrics.http_req_failed.values.rate * 100).toFixed(2)}%\n` };
 }

@@ -1,6 +1,9 @@
 # orderflow
 
-Event-driven order pipeline on AWS: API Gateway → Lambda → EventBridge → Lambda → DynamoDB, with modular Terraform, three environments, and a local simulation on [floci](https://floci.io).
+Event-driven order pipeline on AWS: API Gateway → Lambda → DynamoDB (single
+table) → DynamoDB Streams → publisher Lambda → EventBridge →
+inventory/notifier Lambdas, with modular Terraform, three environments, and a
+local simulation on [floci](https://floci.io).
 
 ![orderflow architecture](docs/architecture.png)
 
@@ -8,8 +11,10 @@ Editable source: [docs/architecture.drawio](docs/architecture.drawio) (open in [
 
 Delivery is **at-least-once everywhere**; correctness comes from **idempotent
 consumers** (idempotency-key claims, `attribute_not_exists` / conditional
-status transitions). Duplicates are harmless no-ops; losses are recovered by
-re-emit-on-retry (see [Failure handling](#failure-handling)).
+status transitions). The order write is the only side effect — a DynamoDB
+Streams publisher emits `OrderPlaced`, so a persisted order cannot silently
+lose its event. Duplicates are harmless no-ops; failures retry through Lambda,
+EventBridge, and the DLQ (see [Failure handling](#failure-handling)).
 
 ## Layout
 
@@ -18,7 +23,7 @@ orderflow/
   infra/modules/{api-gw,eventbridge,lambda,dynamodb,edge,iam,observability}/
   infra/envs/{dev,staging,prod}/   # same modules, own backend key + tfvars
   infra/envs/local/                # floci: dummy creds, local state, no edge Pro dependency? (edge included — floci supports WAF+CloudFront)
-  services/{api-handler,inventory,notifier}/   # Python 3.12, ARM64, one small zip each
+  services/{api-handler,inventory,notifier,publisher}/   # Python 3.12, ARM64, one small zip each
   tests/k6/{load.js,abuse.js}      # legit p95 test + WAF abuse test (real AWS only)
   tests/seed-local.sh              # end-to-end local run + poll to NOTIFIED
 ```
@@ -52,8 +57,16 @@ aws sso login
 # one-time: create versioned artifact + tfstate buckets, copy *.tfvars.example → *.tfvars (gitignored)
 make package TAG=v$(date +%Y%m%d).$(git rev-parse --short HEAD)
 # upload zips, terraform init -backend-config=... , plan, apply — see Makefile (plan/apply/seed)
-make k6-load                                  # p95 < 250ms @ 100 VUs
+make k6-load RATE=100                         # p95 < 250ms at target arrival rate
 ```
+
+## Catalog contract
+
+Catalog rows are `pk=ITEM#<sku>`, `sk=METADATA` with `name` (S), `price`
+(N, integer minor units), `image_key` (S), and `stock` (N). `inventory` reserves
+stock with a conditional atomic decrement; an order whose SKU is missing
+`stock` is marked `REJECTED` (safe default, no oversell). Seed local data with
+`make seed-items`.
 
 ## Promotion (tags, not SHAs)
 
@@ -79,15 +92,18 @@ CI deploys via GitHub OIDC role (`infra/modules/iam`); humans use SSO.
 
 | layer | behavior |
 |---|---|
-| client retry, same key | `200 deduplicated`; stuck `CREATED` re-emits (`reemitted: true`); dead-writer IDEM recovers (`201 recovered`) |
+| client retry, same customer + key | `200 deduplicated`; dead-writer IDEM recovers (`201 recovered`) |
+| order write → event | DynamoDB Streams publisher retries until `PutEvents` succeeds; a persisted order cannot lose `OrderPlaced` |
+| out of stock | atomic stock transaction fails → order `REJECTED` → `InventoryRejected` → notifier; no partial decrement |
+| webhook failure | notifier raises → EventBridge retries (3 over ~1h) → SQS DLQ (14d) + alarm; it is **not** marked notified on failure |
 | EventBridge invoke | 3 retries over ~1h, then SQS DLQ (14d retention) + CloudWatch alarm |
 | bulk replay | bus archive (7d): `aws events start-replay --event-source-arn … --destination-arn <bus>` |
-| deploy gone wrong | weighted alias / tag rollback; `terraform destroy` per env |
+| deploy gone wrong | tag rollback; `terraform destroy` per env |
 
 ## DDoS posture (real AWS)
 
 CloudFront → WAF (managed CommonRuleSet + KnownBadInputs + 300 req/5min/IP
-rate rule on `/orders`) → API GW stage throttle + usage plan. Shield Standard
+rate rule on `/orders`) → API GW stage throttle. Shield Standard
 is automatic ($0); Shield Advanced ($3k/mo) is out of scope. `tests/k6/abuse.js`
 expects 403/429 while legit p95 holds.
 
@@ -96,11 +112,33 @@ ACLs, rules, and the distribution apply and list correctly, but nothing
 actually scrubs traffic, and Shield has no API to emulate. The abuse test only
 means something against real AWS.
 
+## Scaling envelope
+
+This is a capacity-checked baseline, not a claim that the current config serves
+1M concurrent users.
+
+- Prod starts at **300 req/s steady / 600 burst** at API Gateway, with the
+  inventory writer at **50 reserved concurrency**. Dev/staging stay at 100/200
+  and 10 concurrency.
+- DynamoDB is on-demand and has **no status GSI** (the old `STATUS#…` index was
+  a hot partition and was never read). A `CUSTOMER#<id>` GSI belongs with the
+  order-history read path.
+- The event path is stream-driven, so API latency no longer includes
+  `PutEvents`; the target is p95 < 250ms at the arrival rate under test.
+- Before raising limits further, run `tests/k6/load.js` as a ramping arrival
+  rate (`RATE=200 make k6-load`) against prod-like capacity and watch Lambda
+  throttles, DynamoDB throttles, EventBridge failures, DLQ depth, and p95.
+
+**Still intentionally out of scope:** user authentication/tenant isolation
+(Cognito/JWT or your IdP), a customer order-history API, and multi-region DR.
+Add auth before exposing this API to public users.
+
 ## SLOs
 
-- API `POST /orders` p95 < 250ms @ 100 VUs · error rate < 1%
-- Consumer lag (bus → DynamoDB write) p95 < 5s
+- API `POST /orders` p95 < 250ms at the target arrival rate · error rate < 1%
+- Consumer lag (stream → status write) p95 < 5s
 - Zero `Throttles` / `FailedInvocations`; DLQ depth alarm at > 0
+- CloudWatch alarms publish to the `${project}-${env}-alerts` SNS topic
 
 ## Cleanup
 

@@ -25,6 +25,13 @@ resource "aws_iam_role_policy_attachment" "basic" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
 }
 
+# X-Ray active tracing (prod/dev/staging); skipped for the local emulator.
+resource "aws_iam_role_policy_attachment" "xray" {
+  count      = var.tracing_mode == "Active" ? 1 : 0
+  role       = aws_iam_role.fn.name
+  policy_arn = "arn:aws:iam::aws:policy/AWSXRayDaemonWriteAccess"
+}
+
 resource "aws_iam_role_policy" "data" {
   name = "${local.fn}-data"
   role = aws_iam_role.fn.id
@@ -33,8 +40,17 @@ resource "aws_iam_role_policy" "data" {
     Statement = concat(
       var.table_arn != "" ? [{
         Effect   = "Allow"
-        Action   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query"]
+        Action   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query", "dynamodb:TransactWriteItems"]
         Resource = [var.table_arn, "${var.table_arn}/index/*"]
+      }] : [],
+      var.stream_arn != "" ? [{
+        Effect   = "Allow"
+        Action   = ["dynamodb:DescribeStream", "dynamodb:GetRecords", "dynamodb:GetShardIterator"]
+        Resource = [var.stream_arn]
+        }, {
+        Effect   = "Allow"
+        Action   = ["dynamodb:ListStreams"]
+        Resource = ["*"]
       }] : [],
       var.bus_arn != "" ? [{
         Effect   = "Allow"
@@ -86,9 +102,22 @@ resource "aws_lambda_function" "fn" {
     )
   }
 
-  tracing_config { mode = "PassThrough" }
+  tracing_config { mode = var.tracing_mode }
   tags       = merge(var.tags, { Project = var.project, Env = var.env })
   depends_on = [aws_cloudwatch_log_group.fn]
+}
+
+# Only the stream publisher gets an event source mapping. Lambda retries the
+# shard until the EventBridge publication succeeds; bisect isolates bad records.
+resource "aws_lambda_event_source_mapping" "stream" {
+  count                              = var.enable_stream ? 1 : 0
+  event_source_arn                   = var.stream_arn
+  function_name                      = aws_lambda_function.fn.arn
+  starting_position                  = "LATEST"
+  batch_size                         = 10
+  maximum_batching_window_in_seconds = 1
+  maximum_retry_attempts             = -1
+  bisect_batch_on_function_error     = true
 }
 
 resource "aws_lambda_permission" "from_bus" {

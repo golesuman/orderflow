@@ -37,10 +37,9 @@ module "api_handler" {
   memory_mb         = 256
   timeout_s         = 10
   table_arn         = module.table.table_arn
-  bus_arn           = module.bus.bus_arn
+  tracing_mode      = "Active"
   env_vars = {
     TABLE_NAME  = module.table.table_name
-    BUS_NAME    = module.bus.bus_name
     EDGE_DOMAIN = module.edge.distribution_domain
   }
 }
@@ -56,13 +55,13 @@ module "inventory" {
   source_code_hash         = var.lambda_code_hash
   memory_mb                = 256
   timeout_s                = 15
-  reserved_concurrency     = 10 # backpressure on the writer
+  reserved_concurrency     = 50 # headroom for ~100+ orders/s; load-test before raising
   table_arn                = module.table.table_arn
   bus_arn                  = module.bus.bus_arn
+  tracing_mode             = "Active"
   allow_eventbridge_invoke = true
   env_vars = {
     TABLE_NAME = module.table.table_name
-    BUS_NAME   = module.bus.bus_name
   }
 }
 
@@ -78,6 +77,8 @@ module "notifier" {
   memory_mb                = 256
   timeout_s                = 10
   table_arn                = module.table.table_arn
+  bus_arn                  = module.bus.bus_arn
+  tracing_mode             = "Active"
   allow_eventbridge_invoke = true
   create_secret            = true
   secret_name_suffix       = "webhook"
@@ -94,14 +95,34 @@ module "bus" {
   notifier_target_arn  = module.notifier.function_arn
 }
 
+module "publisher" {
+  source            = "../../modules/lambda"
+  project           = "orderflow"
+  env               = "prod"
+  name              = "publisher"
+  s3_bucket         = var.artifact_bucket
+  s3_key            = "lambdas/publisher/${var.lambda_version_tag}.zip"
+  s3_object_version = var.lambda_version_id != "" ? var.lambda_version_id : null
+  source_code_hash  = var.lambda_code_hash
+  memory_mb         = 128
+  timeout_s         = 30
+  bus_arn           = module.bus.bus_arn
+  stream_arn        = module.table.stream_arn
+  enable_stream     = true
+  tracing_mode      = "Active"
+  env_vars = {
+    BUS_NAME = module.bus.bus_name
+  }
+}
+
 module "api" {
   source                = "../../modules/api-gw"
   project               = "orderflow"
   env                   = "prod"
   handler_invoke_arn    = module.api_handler.function_arn
   handler_function_name = module.api_handler.function_name
-  throttle_rate         = 100
-  throttle_burst        = 200
+  throttle_rate         = 300
+  throttle_burst        = 600
 }
 
 module "assets" {
@@ -134,6 +155,7 @@ module "observability" {
     module.api_handler.function_name,
     module.inventory.function_name,
     module.notifier.function_name,
+    module.publisher.function_name,
   ]
 }
 
@@ -143,3 +165,4 @@ output "notifier_secret_arn" {
   value     = module.notifier.secret_arn
   sensitive = true
 }
+output "alarm_topic_arn" { value = module.observability.alarm_topic_arn }

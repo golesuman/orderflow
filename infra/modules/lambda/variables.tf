@@ -23,6 +23,14 @@ variable "timeout_s" {
   type    = number
   default = 10
 }
+variable "tracing_mode" {
+  type    = string
+  default = "PassThrough"
+  validation {
+    condition     = contains(["PassThrough", "Active"], var.tracing_mode)
+    error_message = "tracing_mode must be PassThrough or Active."
+  }
+}
 variable "reserved_concurrency" {
   type    = number
   default = -1
@@ -38,6 +46,14 @@ variable "table_arn" {
 variable "bus_arn" {
   type    = string
   default = ""
+}
+variable "stream_arn" {
+  type    = string
+  default = ""
+}
+variable "enable_stream" {
+  type    = bool
+  default = false
 }
 variable "allow_eventbridge_invoke" {
   type    = bool

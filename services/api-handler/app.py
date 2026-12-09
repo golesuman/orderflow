@@ -1,19 +1,18 @@
-"""api-handler: POST /orders -> validate SKUs -> idempotent write -> OrderPlaced.
+"""api-handler: POST /orders -> validate catalog -> idempotent write -> OrderPlaced.
 
-Catalog lookup first (ITEM# rows, same single table, separate key-space):
-unknown SKU -> 422 before any IDEM claim. Responses carry price snapshots
-+ CDN image URLs built at read time from EDGE_DOMAIN + stored image_key.
+The order write is the only side effect. A DynamoDB Streams publisher turns the
+new CREATED order into an OrderPlaced event, so an order can never be persisted
+without its event being retried. Delivery is at-least-once; consumers dedupe via
+conditional writes.
 
-Thin events (ids only). Delivery is at-least-once; consumers dedupe via
-conditional writes, so re-emits are safe no-ops.
-
-Duplicate-Key branches (same Idempotency-Key seen before):
+Duplicate-Key branches (same Idempotency-Key + customer):
   - order missing          -> dead writer claimed IDEM but never wrote;
-                              write the order fresh and emit (recovered).
-  - order still CREATED     -> write happened, emit may have been lost;
-                              re-emit OrderPlaced (reemitted).
-  - order RESERVED/NOTIFIED -> work already happened; return as-is.
+                              write the order fresh (stream publishes).
+  - order still CREATED     -> write happened; the stream publisher owns the
+                              event, so return the current state.
+  - order RESERVED/...      -> work already happened; return as-is.
 """
+import hashlib
 import json
 import os
 import time
@@ -25,11 +24,15 @@ from botocore.exceptions import ClientError
 
 logger = Logger()
 _ddb = boto3.resource("dynamodb")
-_events = boto3.client("events")
 
 TABLE = os.environ["TABLE_NAME"]
-BUS = os.environ["BUS_NAME"]
 EDGE_DOMAIN = os.environ.get("EDGE_DOMAIN", "")
+
+MAX_ITEMS = 50
+MAX_QTY = 1000
+MAX_CUSTOMER_ID = 128
+MAX_IDEM_KEY = 200
+BATCH_SIZE = 100
 
 
 def _resp(status, body):
@@ -48,36 +51,85 @@ def image_url(image_key):
     return f"https://{EDGE_DOMAIN}/assets/{image_key}"
 
 
-def _get_item(table, sku):
-    return table.get_item(Key={"pk": f"ITEM#{sku}", "sk": "METADATA"}).get("Item")
+def _idem_pk(customer_id, idem_key):
+    """Scope idempotency to the customer and hash the client key so the
+    partition key is bounded and two customers cannot collide."""
+    digest = hashlib.sha256(f"{customer_id}\0{idem_key}".encode()).hexdigest()
+    return f"IDEM#{digest}"
 
 
-def _resolve_items(table, items):
-    """Validate SKUs against the catalog, snapshot price, attach image URLs.
-    Returns (enriched_list, error_response)."""
-    enriched = []
+def _parse_request(event):
+    try:
+        body = json.loads(event.get("body") or "{}")
+    except json.JSONDecodeError:
+        return None, None, _resp(400, {"error": "invalid JSON"})
+    if not isinstance(body, dict):
+        return None, None, _resp(400, {"error": "JSON object required"})
+
+    customer_id = body.get("customer_id")
+    if not isinstance(customer_id, str) or not (1 <= len(customer_id) <= MAX_CUSTOMER_ID):
+        return None, None, _resp(422, {"error": f"customer_id must be 1-{MAX_CUSTOMER_ID} chars"})
+
+    items = body.get("items")
+    if not isinstance(items, list) or not (1 <= len(items) <= MAX_ITEMS):
+        return None, None, _resp(422, {"error": f"items[] must contain 1-{MAX_ITEMS} lines"})
+
+    parsed = []
     for line in items:
-        sku = line.get("sku") if isinstance(line, dict) else None
-        qty = line.get("qty", 1) if isinstance(line, dict) else 1
-        if not sku:
-            return None, _resp(422, {"error": "each item needs sku and qty"})
-        item = _get_item(table, sku)
+        if not isinstance(line, dict):
+            return None, None, _resp(422, {"error": "each item must be an object"})
+        sku = line.get("sku")
+        qty = line.get("qty", 1)
+        if not isinstance(sku, str) or not (1 <= len(sku.strip()) <= 128):
+            return None, None, _resp(422, {"error": "each item needs a valid sku"})
+        if isinstance(qty, bool) or not isinstance(qty, int) or not (1 <= qty <= MAX_QTY):
+            return None, None, _resp(422, {"error": f"qty must be an integer 1-{MAX_QTY}"})
+        parsed.append({"sku": sku.strip(), "qty": qty})
+
+    headers = event.get("headers") or {}
+    idem_key = {str(k).lower(): v for k, v in headers.items()}.get("idempotency-key")
+    if not isinstance(idem_key, str) or not (1 <= len(idem_key) <= MAX_IDEM_KEY):
+        return None, None, _resp(422, {"error": f"Idempotency-Key header is required (1-{MAX_IDEM_KEY} chars)"})
+
+    return customer_id, parsed, None
+
+
+def _get_catalog(table, skus):
+    """BatchGetItem the catalog (max 100 keys) instead of one GetItem per line."""
+    unique = list(dict.fromkeys(skus))
+    pending = [{"pk": f"ITEM#{sku}", "sk": "METADATA"} for sku in unique]
+    found = {}
+    for attempt in range(4):
+        response = table.meta.client.batch_get_item(
+            RequestItems={TABLE: {"Keys": pending, "ConsistentRead": False}}
+        )
+        for raw in response.get("Responses", {}).get(TABLE, []):
+            found[raw["pk"]] = raw
+        pending = response.get("UnprocessedKeys", {}).get(TABLE, {}).get("Keys", [])
+        if not pending:
+            break
+        time.sleep(0.05 * (2 ** attempt))
+    if pending:
+        raise RuntimeError("catalog lookup left unprocessed keys")
+    return found
+
+
+def _resolve_items(table, lines):
+    """Validate SKUs against the catalog, snapshot price, attach image URLs."""
+    catalog = _get_catalog(table, [line["sku"] for line in lines])
+    enriched = []
+    for line in lines:
+        item = catalog.get(f"ITEM#{line['sku']}")
         if not item:
-            return None, _resp(422, {"error": f"unknown sku: {sku}"})
+            return None, _resp(422, {"error": f"unknown sku: {line['sku']}"})
         enriched.append({
-            "sku": sku,
-            "qty": qty,
-            "name": item.get("name", sku),
+            "sku": line["sku"],
+            "qty": line["qty"],
+            "name": item.get("name", line["sku"]),
             "price": int(item.get("price", 0)),  # DynamoDB Number -> Decimal, not JSON-safe
             "image_url": image_url(item.get("image_key")),
         })
     return enriched, None
-
-
-def _idem_key(event):
-    headers = event.get("headers") or {}
-    lowered = {str(k).lower(): v for k, v in headers.items()}
-    return lowered.get("idempotency-key")
 
 
 def _write_order(table, order_id, customer_id, items, now):
@@ -89,21 +141,9 @@ def _write_order(table, order_id, customer_id, items, now):
             "customer_id": customer_id,
             "items": items,
             "status": "CREATED",
-            "gsi1pk": "STATUS#CREATED",
-            "gsi1sk": f"{now}#{order_id}",
             "created_at": now,
-        }
-    )
-
-
-def _emit(order_id):
-    _events.put_events(
-        Entries=[{
-            "Source": "orderflow.api",
-            "DetailType": "OrderPlaced",
-            "Detail": json.dumps({"order_id": order_id}),
-            "EventBusName": BUS,
-        }]
+        },
+        ConditionExpression="attribute_not_exists(pk)",
     )
 
 
@@ -126,31 +166,21 @@ def _clean(o):
 
 
 def handler(event, context):
-    try:
-        body = json.loads(event.get("body") or "{}")
-    except json.JSONDecodeError:
-        return _resp(400, {"error": "invalid JSON"})
+    customer_id, lines, err = _parse_request(event)
+    if err:
+        return err
 
-    items = body.get("items")
-    customer_id = body.get("customer_id")
-    if not items or not isinstance(items, list) or not customer_id:
-        return _resp(422, {"error": "items[] and customer_id required"})
-
-    idem_key = _idem_key(event)
-    if not idem_key:
-        return _resp(422, {"error": "Idempotency-Key header required"})
-
+    headers = event.get("headers") or {}
+    idem_key = {str(k).lower(): v for k, v in headers.items()}.get("idempotency-key")
     table = _ddb.Table(TABLE)
 
-    # Fail fast on unknown SKUs — before claiming an idempotency key.
-    # Enriched lines carry a price snapshot + CDN image URLs.
-    enriched, err = _resolve_items(table, items)
+    enriched, err = _resolve_items(table, lines)
     if err:
         return err
 
     now = int(time.time())
-    order_id = f"ord_{uuid.uuid4().hex[:12]}"
-    idem_pk = f"IDEM#{idem_key}"
+    order_id = f"ord_{uuid.uuid4().hex}"
+    idem_pk = _idem_pk(customer_id, idem_key)
 
     # Claim the idempotency record first. Loser of a race reads the winner.
     try:
@@ -159,6 +189,7 @@ def handler(event, context):
                 "pk": idem_pk,
                 "sk": "IDEM",
                 "order_id": order_id,
+                "customer_id": customer_id,
                 "created_at": now,
                 "expires_at": now + 86400,  # TTL: 24h replay window
             },
@@ -169,25 +200,38 @@ def handler(event, context):
             raise
         existing = table.get_item(Key={"pk": idem_pk, "sk": "IDEM"}).get("Item", {})
         claimed_id = existing.get("order_id")
+        if not claimed_id:
+            logger.error("idempotency record missing order_id", extra={"idem_pk": idem_pk})
+            return _resp(500, {"error": "idempotency record is corrupt"})
         order = _get_order(table, claimed_id)
+        if order and order.get("customer_id") not in (None, customer_id):
+            logger.error("idempotency record belongs to another customer", extra={"idem_pk": idem_pk})
+            return _resp(409, {"error": "idempotency key conflict"})
         if not order:
             # Dead writer: IDEM claimed but order never written. Recover by
-            # writing it now under the claimed id and emitting.
-            order_id = claimed_id or f"ord_{uuid.uuid4().hex[:12]}"
-            _write_order(table, order_id, customer_id, enriched, now)
-            _emit(order_id)
+            # writing it now under the claimed id; the stream publishes.
+            order_id = claimed_id or f"ord_{uuid.uuid4().hex}"
+            try:
+                _write_order(table, order_id, customer_id, enriched, now)
+            except ClientError as write_exc:
+                if write_exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                    raise
+                order = _get_order(table, order_id)
+                if not order:
+                    raise
+                if order.get("customer_id") not in (None, customer_id):
+                    logger.error("order id collision across customers", extra={"order_id": order_id})
+                    return _resp(409, {"error": "order id collision"})
+                return _resp(200, {"order_id": order_id, "items": _clean(order.get("items", enriched)), "status": order.get("status"), "deduplicated": True})
             logger.info("recovered dead writer", extra={"order_id": order_id})
-            return _resp(201, {"order_id": order_id, "items": enriched, "recovered": True})
-        if order.get("status") == "CREATED":
-            # Write happened, emit may have been lost. Re-emit is safe:
-            # consumers dedupe via conditional writes.
-            _emit(claimed_id)
-            logger.info("re-emitted lost event", extra={"order_id": claimed_id})
-            return _resp(200, {"order_id": claimed_id, "items": _clean(order.get("items", enriched)), "deduplicated": True, "reemitted": True})
-        logger.info("duplicate suppressed", extra={"key": idem_key})
-        return _resp(200, {"order_id": claimed_id, "items": _clean(order.get("items", enriched)), "deduplicated": True})
+            return _resp(201, {"order_id": order_id, "items": enriched, "status": "CREATED", "recovered": True})
+        return _resp(200, {
+            "order_id": claimed_id,
+            "items": _clean(order.get("items", enriched)),
+            "status": order.get("status"),
+            "deduplicated": True,
+        })
 
     _write_order(table, order_id, customer_id, enriched, now)
-    _emit(order_id)
     logger.info("order placed", extra={"order_id": order_id})
-    return _resp(201, {"order_id": order_id, "items": enriched})
+    return _resp(201, {"order_id": order_id, "items": enriched, "status": "CREATED"})

@@ -33,8 +33,9 @@ NODES = [
     ("cf", "cloudfront.png", "CloudFront", "CDN + TLS", 270, 200),
     ("waf", "waf.png", "WAF", "managed + rate rule", 470, 200),
     ("apigw", "api-gateway.png", "API Gateway", "POST /orders", 670, 200),
-    ("api", "lambda.png", "api-handler", "validate + idempotent write", 870, 200),
-    ("ddb", "dynamodb.png", "DynamoDB", "metadata only: orders, items, IDEM", 1110, 200),
+    ("api", "lambda.png", "api-handler", "validate + write", 870, 200),
+    ("ddb", "dynamodb.png", "DynamoDB", "orders + IDEM + streams", 1110, 200),
+    ("publisher", "lambda.png", "publisher", "DDB streams", 870, 400),
     ("eb", "eventbridge.png", "EventBridge", "bus + 7d archive", 870, 580),
     ("inv", "lambda.png", "inventory", "CREATED to RESERVED", 1110, 580),
     ("notif", "lambda.png", "notifier", "RESERVED to NOTIFIED", 1110, 800),
@@ -72,23 +73,22 @@ ROUTES = [
     ("cf", "waf", "", False, []),
     ("waf", "apigw", "", False, []),
     ("apigw", "api", "", False, []),
-    ("api", "ddb", "write", False, []),
-    ("api", "eb", "OrderPlaced", False, []),
+    ("api", "ddb", "", False, []),
+    ("ddb", "publisher", "", False, []),
+    ("publisher", "eb", "", False, []),
     ("eb", "inv", "OrderPlaced", False, []),
-    ("inv", "ddb", "reserve", False, []),
-    ("eb", "dlq", "after 3 retries", True, [(918, 540), (1398, 540)]),
-    ("notif", "ddb", "notify", False, [(1280, 848), (1280, 248)]),
-    ("notif", "sm", "resolve at runtime", False, []),
+    ("inv", "ddb", "", False, [(1250, 700), (1250, 248)]),
+    ("eb", "dlq", "", True, [(918, 560), (1398, 560)]),
+    ("notif", "ddb", "", False, [(1280, 848), (1280, 248)]),
+    ("notif", "sm", "", False, []),
     ("api", "client", "201: order + image URLs (sync, via API GW + CloudFront)", False, [(918, 160), (118, 160)]),
     ("cf", "s3", "origin fetch on miss — hits served from edge", False, []),
 ]
 LABEL_POS = {
-    8: (1215, 528, "mm"),   # dlq label: above the run, clear of subtitles
-    9: (1294, 548, "lm"),   # notify label: right of the vertical riser
-    11: (518, 148, "mm"),   # sync response label: above the return lane
-    12: (332, 438, "lm"),   # s3 fetch label: right of the vertical drop
+    12: (518, 148, "mm"),   # sync response label: above the return lane
+    13: (332, 438, "lm"),   # s3 fetch label: right of the vertical drop
 }
-EDGE_COLOR = {11: (255, 153, 0)}  # orange = synchronous response path
+EDGE_COLOR = {12: (255, 153, 0)}  # orange = synchronous response path
 
 
 def route_points(a, b, via):
@@ -132,7 +132,7 @@ def render_png():
     img = Image.new("RGB", (W, H), BG)
     d = ImageDraw.Draw(img)
     d.text((60, 36), "orderflow — event-driven order pipeline", font=FT, fill=INK)
-    d.text((60, 76), "API Gateway  to  Lambda  to  EventBridge  to  DynamoDB  (local sim on floci, prod on AWS)",
+    d.text((60, 76), "API Gateway -> Lambda -> DynamoDB Streams -> EventBridge -> inventory/notifier (local sim on floci)",
            font=FS, fill=GRAY)
     for nid, icon, title, sub, x, y in NODES:
         if icon:
@@ -146,9 +146,9 @@ def render_png():
     d.text((1300 + ICON // 2, 950), "all resources emit metrics + alarms to CloudWatch",
            font=FS, fill=GRAY, anchor="ma")
     # legend, top-right
-    d.line([(1390, 48), (1440, 48)], fill=ORANGE, width=3)
-    d.polygon([(1440, 48), (1428, 42), (1428, 54)], fill=ORANGE)
-    d.text((1450, 48), "sync 201 response", font=FS, fill=GRAY, anchor="lm")
+    d.line([(1320, 48), (1370, 48)], fill=ORANGE, width=3)
+    d.polygon([(1370, 48), (1358, 42), (1358, 54)], fill=ORANGE)
+    d.text((1380, 48), "sync 201 response", font=FS, fill=GRAY, anchor="lm")
     for i, (a, b, label, dashed, via) in enumerate(ROUTES):
         pts = route_points(a, b, via)
         col = EDGE_COLOR.get(i, GRAY if dashed else INK)
